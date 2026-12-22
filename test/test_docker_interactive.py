@@ -1,8 +1,11 @@
 import os
 import subprocess
+import time
 
 import pytest
 from ib_insync import IB, util, Forex
+
+from conftest import stop_container
 
 IMAGE_NAME = os.environ['IMAGE_NAME']
 
@@ -23,7 +26,7 @@ def ib_docker(request):
     
     # at the end of the test suite, destroy the container
     def remove_container():
-        subprocess.check_call(['docker', 'rm', '-f', docker_id])
+        stop_container(docker_id, graceful=True)
     request.addfinalizer(remove_container)
     yield docker_id
 
@@ -35,25 +38,37 @@ CONNECT_RETRY_EXCEPTIONS = (
 
 def _connect_with_retry(ib, host, port, client_id, wait_seconds):
     """Poll-connect to the gateway until it accepts or `wait_seconds` elapse."""
-    while not ib.isConnected() and wait_seconds > 0:
+    deadline = time.monotonic() + wait_seconds
+    while not ib.isConnected() and time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         try:
             IB.sleep(1)
-            ib.connect(host, port, clientId=client_id)
+            ib.connect(
+                host, port, clientId=client_id, timeout=min(15, max(1, remaining))
+            )
         except CONNECT_RETRY_EXCEPTIONS:
             pass
-        wait_seconds -= 1
+    if not ib.isConnected():
+        pytest.fail(
+            f"Timed out after {wait_seconds}s connecting to {host}:{port}"
+        )
 
 
 def test_ibgw_interactive(ib_docker):
     ib = IB()
-    _connect_with_retry(ib, 'localhost', 4002, client_id=998, wait_seconds=120)
+    try:
+        _connect_with_retry(ib, 'localhost', 4002, client_id=998, wait_seconds=120)
 
-    contract = Forex('EURUSD')
-    bars = ib.reqHistoricalData(
-        contract, endDateTime='', durationStr='30 D',
-        barSizeSetting='1 hour', whatToShow='MIDPOINT', useRTH=True)
+        contract = Forex('EURUSD')
+        bars = ib.reqHistoricalData(
+            contract, endDateTime='', durationStr='30 D',
+            barSizeSetting='1 hour', whatToShow='MIDPOINT', useRTH=True)
 
-    print(util.df(bars))
+        print(util.df(bars))
+    finally:
+        ib.disconnect()
 
 
 def test_ibgw_restart(ib_docker):
@@ -63,11 +78,14 @@ def test_ibgw_restart(ib_docker):
         ['docker', 'container', 'start', ib_docker]).decode().strip()
 
     ib = IB()
-    _connect_with_retry(ib, 'localhost', 4002, client_id=998, wait_seconds=60)
+    try:
+        _connect_with_retry(ib, 'localhost', 4002, client_id=998, wait_seconds=60)
 
-    contract = Forex('EURUSD')
-    bars = ib.reqHistoricalData(
-        contract, endDateTime='', durationStr='30 D',
-        barSizeSetting='1 hour', whatToShow='MIDPOINT', useRTH=True)
+        contract = Forex('EURUSD')
+        bars = ib.reqHistoricalData(
+            contract, endDateTime='', durationStr='30 D',
+            barSizeSetting='1 hour', whatToShow='MIDPOINT', useRTH=True)
 
-    print(util.df(bars))
+        print(util.df(bars))
+    finally:
+        ib.disconnect()

@@ -4,7 +4,7 @@ import subprocess
 import pytest
 import requests
 
-from conftest import wait_for_healthcheck, wait_for_rest_api
+from conftest import stop_container, wait_for_healthcheck, wait_for_rest_api
 
 IMAGE_NAME = os.environ['IMAGE_NAME']
 
@@ -23,7 +23,7 @@ def test_healthcheck():
     try:
         wait_for_healthcheck(docker_id)
     finally:
-        subprocess.check_call(['docker', 'rm', '-f', docker_id])
+        stop_container(docker_id, graceful=True)
 
 
 def test_healthcheck_api():
@@ -48,7 +48,7 @@ def test_healthcheck_api():
         response = requests.get("http://127.0.0.1:8080/healthcheck", timeout=10)
         assert response.ok
     finally:
-        subprocess.check_call(['docker', 'rm', '-f', docker_id])
+        stop_container(docker_id, graceful=True)
 
 
 def test_healthcheck_api_fail():
@@ -72,4 +72,4 @@ def test_healthcheck_api_fail():
         response = requests.get("http://127.0.0.1:8080/healthcheck", timeout=10)
         assert not response.ok
     finally:
-        subprocess.check_call(['docker', 'rm', '-f', docker_id])
+        stop_container(docker_id, graceful=False)

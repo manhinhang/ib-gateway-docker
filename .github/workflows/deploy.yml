@@ -63,7 +63,9 @@ jobs:
         with:
           context: .
           platforms: ${{ matrix.platform }}
-          build-args: CHANNEL=${{ matrix.channel }}
+          build-args: |
+            CHANNEL=${{ matrix.channel }}
+            IBC_ASSET_URL=${{ needs.test.outputs.ibc-asset-url }}
           outputs: type=image,name=${{ matrix.registry.images }},push-by-digest=true,name-canonical=true,push=true
       - name: Export digest
         run: |
