@@ -10,6 +10,10 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    outputs:
+      ibc-asset-url:
+        description: "Resolved IBC Linux zip download URL"
+        value: ${{ jobs.resolve-ibc.outputs.ibc-asset-url }}
 
 # Serialize every build-test run repo-wide. Each run logs into the shared
 # IB paper account, and IB Gateway permits a single login session per
@@ -31,7 +35,22 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
+  resolve-ibc:
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    timeout-minutes: 5
+    outputs:
+      ibc-asset-url: ${{ steps.resolve.outputs.ibc-asset-url }}
+    steps:
+    - uses: actions/checkout@v4
+    - name: Resolve latest IBC release asset URL
+      id: resolve
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: scripts/ci/resolve-ibc-release.sh --github-output
+
   build-arch:
+    needs: resolve-ibc
     # Build and run the full functional suite natively on each architecture.
     # The matrix value only selects the runner; each build targets the
     # runner's native arch, so no QEMU emulation is involved.
@@ -65,6 +84,7 @@ jobs:
         context: .
         push: false
         tags: ${{ env.IMAGE_NAME }}
+        build-args: IBC_ASSET_URL=${{ needs.resolve-ibc.outputs.ibc-asset-url }}
     - name: Verify healthcheck inside container
       run: |
         CONTAINER_ID=$(docker run \
@@ -115,14 +135,35 @@ jobs:
           -p 4002:4002 \
           -d \
           $IMAGE_NAME)
-        sleep 30
-        pip install ib_insync pandas
-        python examples/ib_insync/scripts/connect_gateway.py
+        echo "Container started: $CONTAINER_ID"
         # Log the gateway off IB cleanly before removing the container, so
-        # the session does not linger into the next matrix leg.
-        scripts/ci/graceful-stop.sh docker "$CONTAINER_ID" || true
-        timeout 90 docker wait "$CONTAINER_ID" >/dev/null 2>&1 || true
-        docker rm -f "$CONTAINER_ID" >/dev/null 2>&1 || true
+        # the session does not linger into the next step or matrix leg.
+        teardown() {
+          scripts/ci/graceful-stop.sh docker "$CONTAINER_ID" || true
+          timeout 90 docker wait "$CONTAINER_ID" >/dev/null 2>&1 || true
+          docker rm -f "$CONTAINER_ID" >/dev/null 2>&1 || true
+        }
+        trap teardown EXIT
+        healthy=0
+        for i in $(seq 1 12); do
+          echo "Healthcheck attempt $i/12..."
+          if docker exec "$CONTAINER_ID" healthcheck 2>/dev/null; then
+            echo "Healthcheck passed"
+            healthy=1
+            break
+          fi
+          sleep 10
+        done
+        if [ "$healthy" -ne 1 ]; then
+          echo "Healthcheck failed after 120 seconds"
+          docker logs "$CONTAINER_ID" || true
+          exit 1
+        fi
+        if ! python examples/ib_insync/scripts/connect_gateway.py; then
+          echo "connect_gateway.py failed; container logs follow:"
+          docker logs "$CONTAINER_ID" || true
+          exit 1
+        fi
       env:
         IB_ACCOUNT: ${{ secrets.IB_ACCOUNT }}
         IB_PASSWORD: ${{ secrets.IB_PASSWORD }}
@@ -160,7 +201,17 @@ jobs:
           --no-lb --servers 1 --agents 0 --wait
 
     - name: Import image into k3d
-      run: k3d image import "$IMAGE_NAME" -c ib-gateway-ci
+      run: |
+        # Use direct mode to avoid the flaky k3d-tools shared-volume tarball
+        # race (which can fail with "no such file or directory" while still
+        # exiting 0). Verify containerd actually registered the image and
+        # fall back to streaming `docker save | ctr images import` if needed.
+        k3d image import -m direct "$IMAGE_NAME" -c ib-gateway-ci || true
+        if ! docker exec k3d-ib-gateway-ci-server-0 ctr -n k8s.io images ls -q | grep -qF "$IMAGE_NAME"; then
+          echo "k3d image import did not register ${IMAGE_NAME}; falling back to docker save | ctr import"
+          docker save "$IMAGE_NAME" | docker exec -i k3d-ib-gateway-ci-server-0 ctr -n k8s.io images import -
+        fi
+        docker exec k3d-ib-gateway-ci-server-0 ctr -n k8s.io images ls -q | grep -F "$IMAGE_NAME"
 
     - name: Apply manifests with real credentials
       run: |
@@ -255,12 +306,16 @@ jobs:
   # protection.
   build:
     name: build
-    needs: build-arch
+    needs: [resolve-ibc, build-arch]
     if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     steps:
-    - name: Require every architecture leg to succeed
+    - name: Require resolve-ibc and every architecture leg to succeed
       run: |
+        if [ "${{ needs.resolve-ibc.result }}" != "success" ]; then
+          echo "resolve-ibc did not succeed: ${{ needs.resolve-ibc.result }}"
+          exit 1
+        fi
         if [ "${{ needs.build-arch.result }}" != "success" ]; then
           echo "build-arch did not succeed: ${{ needs.build-arch.result }}"
           exit 1

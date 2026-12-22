@@ -20,17 +20,32 @@ jobs:
       actions: write
     env:
       IMAGE_NAME: ib-gateway-docker
-      IBC_VERSION_JSON_URL: "https://api.github.com/repos/IbcAlpha/IBC/releases"
     steps:
     - uses: actions/checkout@v4
     - name: detect new versions
       id: check-update
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
+        set -euo pipefail
         # version.json is JSONP (callback-wrapped); strip the wrapper, then jq.
         strip_jsonp() { sed -E 's/^[^(]+\(//; s/\);[[:space:]]*$//'; }
-        IB_GATEWAY_LATEST_VER=$(curl -fsSL "https://download2.interactivebrokers.com/installers/ibgateway/latest-standalone/version.json" | strip_jsonp | jq -r '.buildVersion')
-        IB_GATEWAY_STABLE_VER=$(curl -fsSL "https://download2.interactivebrokers.com/installers/ibgateway/stable-standalone/version.json" | strip_jsonp | jq -r '.buildVersion')
-        IBC_VER=$(curl -fsSL "${IBC_VERSION_JSON_URL}" | jq -r '.[0].name')
+        IB_GATEWAY_LATEST_VER=$(curl -fsSL --retry 3 --retry-delay 2 "https://download2.interactivebrokers.com/installers/ibgateway/latest-standalone/version.json" | strip_jsonp | jq -r '.buildVersion // empty')
+        IB_GATEWAY_STABLE_VER=$(curl -fsSL --retry 3 --retry-delay 2 "https://download2.interactivebrokers.com/installers/ibgateway/stable-standalone/version.json" | strip_jsonp | jq -r '.buildVersion // empty')
+        IBC_VER=$(scripts/ci/resolve-ibc-release.sh --ver)
+
+        for pair in \
+          "IB_GATEWAY_LATEST_VER:${IB_GATEWAY_LATEST_VER}" \
+          "IB_GATEWAY_STABLE_VER:${IB_GATEWAY_STABLE_VER}" \
+          "IBC_VER:${IBC_VER}"; do
+          name="${pair%%:*}"
+          val="${pair#*:}"
+          if [ -z "$val" ] || [ "$val" = "null" ]; then
+            echo "ERROR: failed to detect ${name} (got '${val}')" >&2
+            exit 1
+          fi
+        done
+
         source versions.env
 
         HAS_UPDATE='false'

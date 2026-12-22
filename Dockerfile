@@ -31,12 +31,42 @@ RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
            exit 1; } \
  && chmod +x /tmp/ibgw.sh
 
-# download IBC. -f makes curl fail loudly on HTTP errors instead of piping
-# the error body into jq and producing a confusing parse error.
-RUN IBC_ASSET_URL=$(curl -fsSL ${IBC_VERSION_JSON_URL} | jq -r '.[0].assets[]|select(.name | test("IBCLinux*")).browser_download_url') \
- && wget -q -O /tmp/IBC.zip ${IBC_ASSET_URL} \
- && unzip /tmp/IBC.zip -d ${IBC_PATH} \
- && chmod +x ${IBC_PATH}/*.sh ${IBC_PATH}/*/*.sh
+# download IBC. CI passes IBC_ASSET_URL (resolved once with GITHUB_TOKEN)
+# so builds never hit unauthenticated api.github.com rate limits (HTTP 403)
+# on shared runner IPs. Local builds without the build-arg resolve the
+# latest release automatically, falling back to the non-API releases/latest
+# redirect if api.github.com is rate-limited.
+ARG IBC_ASSET_URL=""
+RUN set -eu; \
+    URL="${IBC_ASSET_URL}"; \
+    if [ -z "$URL" ]; then \
+      if RELEASES_JSON=$(curl -fsSL --retry 3 --retry-delay 2 -H "Accept: application/vnd.github+json" "${IBC_VERSION_JSON_URL}"); then \
+        URL=$(printf '%s' "$RELEASES_JSON" | jq -r '[.[] | select(.draft == false and .prerelease == false) | .assets[] | select(.name | startswith("IBCLinux")) | .browser_download_url][0] // empty'); \
+      fi; \
+    fi; \
+    if [ -z "$URL" ]; then \
+      EFFECTIVE_URL=$(curl -fsSLI --retry 3 --retry-delay 2 -o /dev/null -w '%{url_effective}' "https://github.com/IbcAlpha/IBC/releases/latest"); \
+      case "$EFFECTIVE_URL" in \
+        */releases/tag/*) \
+          TAG="${EFFECTIVE_URL##*/}"; \
+          for VER in "$TAG" "${TAG%%-*}"; do \
+            CANDIDATE="https://github.com/IbcAlpha/IBC/releases/download/${TAG}/IBCLinux-${VER}.zip"; \
+            if curl -fsSLI --retry 3 --retry-delay 2 -o /dev/null "$CANDIDATE"; then \
+              URL="$CANDIDATE"; \
+              break; \
+            fi; \
+          done ;; \
+      esac; \
+    fi; \
+    if [ -z "$URL" ]; then \
+      echo "ERROR: could not resolve IBC Linux release asset URL" >&2; \
+      exit 1; \
+    fi; \
+    echo "Downloading IBC from: $URL"; \
+    curl -fsSL --retry 3 --retry-delay 2 -o /tmp/IBC.zip "$URL"; \
+    unzip -q /tmp/IBC.zip -d "${IBC_PATH}"; \
+    rm -f /tmp/IBC.zip; \
+    chmod +x "${IBC_PATH}"/*.sh "${IBC_PATH}"/*/*.sh
 
 # copy IBC/Jts configs
 COPY ibc/config.ini ${IBC_INI}
@@ -44,9 +74,14 @@ COPY ibc/config.ini ${IBC_INI}
 # Extract IB Gateway version. version.json is JSONP (callback-wrapped),
 # e.g. `ibgatewaylatest_callback({"buildVersion":"10.46.1d",...});`.
 # Strip the callback wrapper before piping to jq.
-RUN curl -fsSL "https://download2.interactivebrokers.com/installers/ibgateway/${CHANNEL}-standalone/version.json" \
- | sed -E 's/^[^(]+\(//; s/\);[[:space:]]*$//' \
- | jq -r '.buildVersion' > /tmp/ibgw-version
+RUN set -eu; \
+    VERSION_JSON=$(curl -fsSL --retry 3 --retry-delay 2 "https://download2.interactivebrokers.com/installers/ibgateway/${CHANNEL}-standalone/version.json"); \
+    IB_VER=$(printf '%s' "$VERSION_JSON" | sed -E 's/^[^(]+\(//; s/\);[[:space:]]*$//' | jq -r '.buildVersion // empty'); \
+    if [ -z "$IB_VER" ] || [ "$IB_VER" = "null" ]; then \
+      echo "ERROR: could not extract IB Gateway version from version.json" >&2; \
+      exit 1; \
+    fi; \
+    printf '%s\n' "$IB_VER" > /tmp/ibgw-version
 
 # Resolve the matching TWS API zip URL. IB routinely ships a new
 # gateway minor before publishing the matching twsapi_macunix.NN.01.zip
